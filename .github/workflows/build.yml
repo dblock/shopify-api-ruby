@@ -3,6 +3,7 @@ name: CI
 on:
   - push
   - pull_request
+  - workflow_dispatch
 
 jobs:
   build:
@@ -35,9 +36,74 @@ jobs:
       - name: Run Typecheck
         run: |
           bundle exec srb tc
+
+  # The tests: each Ruby version has a queue of the test files, and `workers`
+  # is how many runners take files from it at once (https://github.com/dblock/bored-ci).
+  # Every queue runs what `rake test:library` and `rake test:rest_wrappers` run.
+  test-builds:
+    name: Test builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      queues: ${{ steps.builds.outputs.queues }}
+      workers: ${{ steps.builds.outputs.workers }}
+    steps:
+      - id: builds
+        env:
+          BUILDS: |
+            [
+              { "ruby": "3.2", "workers": 6 },
+              { "ruby": "3.3", "workers": 3 },
+              { "ruby": "3.4", "workers": 3 }
+            ]
+        # One entry for each worker, with its build's queue.
+        run: |
+          echo "queues=$(jq 'length' <<< "$BUILDS")" >> "$GITHUB_OUTPUT"
+          echo "workers=$(jq -c '[.[] | . as $build | range(1; .workers + 1) | {processes: "auto"} + $build + {
+            worker: .,
+            queue: ("ruby-" + $build.ruby)
+          }]' <<< "$BUILDS")" >> "$GITHUB_OUTPUT"
+
+  # This job holds the queues and waits for the workers below.
+  test-queues:
+    needs: test-builds
+    name: Test queues
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: dblock/bored-ci/coordinator@30076fa1a7325b656c387360f27fc18bd5057813 # v0.7.0
+        with:
+          list: files
+          queues: ${{ needs.test-builds.outputs.queues }}
+
+  # Each job is one worker of its build's queue.
+  test:
+    needs: test-builds
+    name: Ruby ${{ matrix.entry.ruby }} test (${{ matrix.entry.worker }} of ${{ matrix.entry.workers }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJSON(needs.test-builds.outputs.workers) }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Set up Ruby ${{ matrix.entry.ruby }}
+        uses: ruby/setup-ruby@829114fc20da43a41d27359103ec7a63020954d4 # v1.255.0
+        with:
+          ruby-version: ${{ matrix.entry.ruby }}
+          bundler-cache: true
       - name: Run tests
-        run: |
-          bundle exec rake test:library
-      - name: Run REST wrapper tests
-        run: |
-          bundle exec rake test:rest_wrappers
+        uses: dblock/bored-ci/worker@30076fa1a7325b656c387360f27fc18bd5057813 # v0.7.0
+        with:
+          queue: ${{ matrix.entry.queue }}
+          workers: ${{ matrix.entry.workers }}
+          processes: ${{ matrix.entry.processes }}
+          serve: minitest
